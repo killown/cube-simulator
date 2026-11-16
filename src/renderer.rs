@@ -78,6 +78,10 @@ pub struct State<'a> {
     /// Whether the most-recently-processed pacing record had `vblank_mul > 1`.
     /// Reset each frame, fed into the benchmark tick.
     any_vblank_miss_this_frame: bool,
+    /// Consecutive frames whose raw `vblank_mul > 1`. Used to gate the yellow
+    /// trigger so a single isolated overrun does not fire it. Reset to 0 on
+    /// any on-time frame.
+    miss_run: u32,
     /// Hardware GPU execution timer. Wraps a `TIMESTAMP_QUERY` `QuerySet`, is a
     /// zero-cost no-op when the adapter does not support the feature.
     gpu_timer: GpuTimer,
@@ -500,7 +504,11 @@ impl<'a> State<'a> {
 
         let benchmark = args
             .bench_secs
-            .map(|secs| BenchmarkState::new(secs, args.bench_warmup, args.bench_max));
+            .map(|secs| {
+                BenchmarkState::new(secs, args.bench_warmup, args.bench_max)
+                    .with_sync_threshold(args.bench_sync)
+                    .with_sync_room(args.bench_sync_room)
+            });
 
         let pll = if args.pll {
             let ctrl = PllController::new(frame_budget_ms);
@@ -538,7 +546,15 @@ impl<'a> State<'a> {
             last_frame_time: now,
             last_pres_ts: None,
             metrics: FrameMetrics::new(frame_budget_ms),
-            pacing: PacingAnalyzer::new(frame_budget_ms),
+            pacing: {
+                let analyzer = PacingAnalyzer::new(frame_budget_ms);
+                // FRAME_TEST_NOMINAL_GRID=1 grades against the mode's nominal period instead
+                if std::env::var_os("FRAME_TEST_NOMINAL_GRID").is_some() {
+                    analyzer
+                } else {
+                    analyzer.with_period_tracking()
+                }
+            },
             csv_file,
             json_file,
             frame_log_file,
@@ -550,6 +566,7 @@ impl<'a> State<'a> {
             benchmark,
             benchmark_done: false,
             any_vblank_miss_this_frame: false,
+            miss_run: 0,
             gpu_timer,
             gpu_tier,
             last_micro_vblank_mul: 0,
@@ -654,22 +671,27 @@ impl<'a> State<'a> {
         // RED  (stutter_decay):  severe regime, EMA(vblank_mul) > 1.15.
         //   Lingers ~45 frames so a bad run leaves a long-lasting red ghost.
         const STUTTER_DECAY_RATE: f32 = 1.0 / 45.0;
-        // YELLOW (pacing_decay): per-frame warning, any single vblank_mul > 1.
+        // YELLOW (pacing_decay): sustained miss run, not a single vblank miss.
         //   Fades quickly (~30 frames) so it reads as a momentary ping, not an alarm.
         const PACING_DECAY_RATE: f32 = 1.0 / 30.0;
-        // EMA smoothing: α=0.05 gives a ~19-frame half-life, long enough to
-        // ignore a single dropped frame but short enough to react to a bad run
-        // within ~60ms at 165 Hz.
-        const PACING_EMA_ALPHA: f32 = 0.05;
+        // EMA smoothing: α=0.02 gives a ~35-frame half-life. Slower than 0.05
+        // so a single stray overrun moves the EMA by only ~2%, not ~5%, and a
+        // scheduler hiccup cannot drag it over the threshold on its own.
+        const PACING_EMA_ALPHA: f32 = 0.02;
         // Fire red once the rolling mean vblank cost exceeds 1.15×.
         // 1.15 corresponds to roughly 1 dropped frame every 7 frames, a
         // clearly degraded regime without penalising isolated one-off drops.
         const PACING_EMA_THRESHOLD: f32 = 1.15;
+        // Consecutive raw vblank misses required before the yellow trigger
+        // fires. A one-off 2× frame from scheduler noise needs a second miss
+        // adjacent to it to count.
+        const YELLOW_MISS_RUN: u32 = 2;
 
         // Decay both markers unconditionally, trigger paths only set them to 1.0.
         // stutter_decay (red) is set in the HW pacing block below on EMA breach,
         // or in the CPU fallback on threshold breach.
-        // pacing_decay (yellow) is set on any single vblank_mul > 1.
+        // pacing_decay (yellow) is set once a consecutive run of misses crosses
+        // YELLOW_MISS_RUN.
         self.stutter_decay = (self.stutter_decay - STUTTER_DECAY_RATE).max(0.0);
         self.pacing_decay = (self.pacing_decay - PACING_DECAY_RATE).max(0.0);
         self.any_vblank_miss_this_frame = false;
@@ -980,7 +1002,6 @@ impl<'a> State<'a> {
         let samples_empty = samples.is_empty();
         let mut wsi_delta_ms: Option<f32> = None;
         let mut pacing_record = None;
-        let mut sample_miss = false;
         for (now_ns, sub, vsync) in samples {
             // A VSYNC-flagged presentation time is a true vblank edge.
             let anchor = vsync.then_some(now_ns).or(hw_vblank_ns);
@@ -1048,6 +1069,16 @@ impl<'a> State<'a> {
                 self.last_micro_vblank_mul = 0;
             }
 
+            // Track a run of consecutive raw misses so a single isolated 2×
+            // frame (scheduler hiccup, one-off overrun) does not fire the
+            // yellow trigger. A second miss on the next frame promotes the
+            // run to the trigger threshold.
+            if raw_vblank_mul > 1 {
+                self.miss_run = self.miss_run.saturating_add(1);
+            } else {
+                self.miss_run = 0;
+            }
+
             // Feed the raw timestamp into the pacing analyzer before the
             // 500ms tick gate so every individual frame's phase drift and
             // sync score are captured and logged at full frame resolution.
@@ -1070,10 +1101,6 @@ impl<'a> State<'a> {
                 }
             }
 
-            if raw_vblank_mul > 1 {
-                sample_miss = true;
-            }
-
             if let Some(record) = &rec {
                 if let Some(s) = record.slack_ms {
                     self.slack_ms = s;
@@ -1088,8 +1115,13 @@ impl<'a> State<'a> {
                     live_cube_count,
                     self.pll_diag.as_ref(),
                 );
+                if let Some(bench) = self.benchmark.as_mut() {
+                    bench.observe_sync(record.sync_score);
+                }
 
-                if record.vblank_mul > 1 {
+                // Yellow fires only once the consecutive-miss run crosses the
+                // threshold, so a single isolated overrun is filtered out.
+                if self.miss_run >= YELLOW_MISS_RUN {
                     self.pacing_decay = 1.0;
                     self.any_vblank_miss_this_frame = true;
                 }
@@ -1106,11 +1138,6 @@ impl<'a> State<'a> {
             }
 
             wsi_delta_ms = delta.filter(|&ms| ms > 0.0 && ms < 1000.0);
-        }
-
-        if sample_miss {
-            self.pacing_decay = 1.0;
-            self.any_vblank_miss_this_frame = true;
         }
 
         let presentation_ts: Option<u64> = self.last_pres_ts.filter(|_| wsi_delta_ms.is_some());
@@ -1171,19 +1198,24 @@ impl<'a> State<'a> {
         // Runs after the uniforms are updated so the last frame of a step still
         // renders the correct cube count before the machine advances.
         if let Some(bench) = self.benchmark.as_mut() {
+            // Give the EMA time to converge at the start of each measurement
+            // window before any trigger can fire. The previous cube count's
+            // EMA is already reset at the step boundary, but a fresh 1.0 seed
+            // needs ~30 frames at α=0.02 before it reacts meaningfully to a
+            // real 2× frame.
+            const EMA_WARMUP_FRAMES: u32 = 30;
+
             let was_measuring = bench.is_measuring();
             let prev_cubes = bench.current_cubes;
-            let miss_for_tick = if samples_empty {
-                false
-            } else {
-                self.any_vblank_miss_this_frame
-            };
-            let pacing_for_tick = if samples_empty {
+            let in_ema_warmup = bench.measured_frames() < EMA_WARMUP_FRAMES;
+
+            let miss_for_tick = !samples_empty && !in_ema_warmup && self.any_vblank_miss_this_frame;
+            let pacing_for_tick = if samples_empty || in_ema_warmup {
                 0.0
             } else {
                 self.pacing_decay
             };
-            let stutter_for_tick = if samples_empty {
+            let stutter_for_tick = if samples_empty || in_ema_warmup {
                 0.0
             } else {
                 self.stutter_decay
@@ -1207,6 +1239,7 @@ impl<'a> State<'a> {
                     self.stutter_decay = 0.0;
                     self.vblank_mul_ema = 1.0;
                     self.last_micro_vblank_mul = 0;
+                    self.miss_run = 0;
                 }
                 // Hot-patch the cube count in the live uniform without waiting
                 // for the next 500ms metrics tick.

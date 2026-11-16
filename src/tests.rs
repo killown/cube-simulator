@@ -245,8 +245,11 @@ mod uniforms {
             bench_secs: None,
             bench_warmup: 2,
             bench_max: 64,
+            bench_sync: None,
+            bench_sync_room: 1.0,
             shader: None,
             pll: false,
+            allow_sw_timestamps: false,
         }
     }
 
@@ -639,5 +642,122 @@ mod frame_log_json_schema {
         let v: serde_json::Value = serde_json::from_str(line.trim()).expect("must be valid JSON");
         assert_eq!(v["pll_lock"], 1, "pll_lock must be 1 when Locked");
         assert_eq!(v["pll_error_ns"], 100_000i64);
+    }
+}
+
+#[cfg(test)]
+mod period_tracking {
+    use crate::metrics::PacingAnalyzer;
+
+    const NOMINAL_MS: f32 = 6.0605; // mode timings say 165.000 Hz
+    const REAL_NS: u64 = 6_066_000; // the display really scans out at ~164.85 Hz
+
+    fn run(tracking: bool, frames: u64) -> Vec<f32> {
+        let mut a = PacingAnalyzer::new(NOMINAL_MS);
+        if tracking {
+            a = a.with_period_tracking();
+        }
+        let mut sync = Vec::new();
+        for i in 0..frames {
+            let jitter = (i % 3) as u64 * 1_000; // +-1 us
+            let ts = 1_000_000_000 + i * REAL_NS + jitter;
+            if let Some(r) = a.push(ts, None, None, None, None, None, None) {
+                sync.push(r.sync_score);
+            }
+        }
+        sync
+    }
+
+    #[test]
+    fn nominal_grid_sweeps_when_the_clock_is_off() {
+        let sync = run(false, 2000);
+        let mean = sync.iter().sum::<f32>() / sync.len() as f32;
+        assert!(mean < 70.0, "mean sync {mean} should be dragged down by the clock offset");
+    }
+
+    #[test]
+    fn tracked_grid_scores_a_clean_cadence_near_100() {
+        let sync = run(true, 2000);
+        let tail = &sync[sync.len() - 1000..];
+        let min = tail.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(min > 99.0, "min sync {min} after lock, expected > 99");
+    }
+
+    #[test]
+    fn tracked_grid_recovers_after_a_gpu_bound_stall() {
+        // 400 clean frames, 70 frames each 0.25 ms late (GPU over budget), then clean again
+        let mut a = PacingAnalyzer::new(NOMINAL_MS).with_period_tracking();
+        let mut t = 1_000_000_000u64;
+        let mut sync = Vec::new();
+        for i in 0..770u64 {
+            let extra = if (400..470).contains(&i) { 250_000 } else { 0 };
+            t += REAL_NS + extra + (i % 3) * 1_000;
+            if let Some(r) = a.push(t, None, None, None, None, None, None) {
+                sync.push((i, r.sync_score));
+            }
+        }
+        let stall_min = sync
+            .iter()
+            .filter(|(i, _)| (400..470).contains(i))
+            .map(|(_, s)| *s)
+            .fold(f32::MAX, f32::min);
+        assert!(stall_min < 80.0, "the stall must be visible, min sync {stall_min}");
+        let tail_min = sync
+            .iter()
+            .filter(|(i, _)| *i >= 670)
+            .map(|(_, s)| *s)
+            .fold(f32::MAX, f32::min);
+        assert!(tail_min > 98.0, "sync should recover after the stall, min {tail_min}");
+    }
+
+    #[test]
+    fn one_late_frame_during_calibration_does_not_skew_the_period() {
+        // A frame 2 ms late inside the 64 calibration frames still rounds to one period.
+        // A plain mean would lock the period ~30 us long and sync would sit near 84 % for
+        // about a minute; the median-based calibration ignores it.
+        let mut a = PacingAnalyzer::new(NOMINAL_MS).with_period_tracking();
+        let mut t = 1_000_000_000u64;
+        let mut sync = Vec::new();
+        for i in 0..600u64 {
+            let extra = if i == 30 { 2_000_000 } else { 0 };
+            t += REAL_NS + extra + (i % 3) * 1_000;
+            if let Some(r) = a.push(t, None, None, None, None, None, None) {
+                sync.push(r.sync_score);
+            }
+        }
+        let tail = &sync[sync.len() - 300..];
+        let min = tail.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(min > 99.0, "min sync {min} after a late calibration frame, expected > 99");
+    }
+
+    #[test]
+    fn tracked_grid_still_flags_a_late_frame() {
+        let mut a = PacingAnalyzer::new(NOMINAL_MS).with_period_tracking();
+        let mut last = None;
+        for i in 0..400u64 {
+            let late = if i == 399 { 1_500_000 } else { 0 }; // 1.5 ms late
+            let ts = 1_000_000_000 + i * REAL_NS + late;
+            last = a.push(ts, None, None, None, None, None, None);
+        }
+        let r = last.expect("record");
+        assert!(r.sync_score < 80.0, "late frame scored {}", r.sync_score);
+    }
+}
+
+#[cfg(test)]
+mod bench_sync_gate {
+    use crate::benchmark::{BenchScore, BenchStepResult, BenchTrigger};
+
+    #[test]
+    fn sync_trigger_ends_the_clean_run_and_is_penalised() {
+        let results = vec![
+            BenchStepResult { cube_count: 1, measured_secs: 1.0, trigger: None },
+            BenchStepResult { cube_count: 2, measured_secs: 1.0, trigger: None },
+            BenchStepResult { cube_count: 3, measured_secs: 1.0, trigger: Some(BenchTrigger::Sync) },
+        ];
+        let s = BenchScore::compute(&results);
+        assert_eq!(s.clean_cubes, 2);
+        assert!(matches!(s.trigger, Some((3, BenchTrigger::Sync))));
+        assert_eq!(s.perfect_bonus, 0);
     }
 }

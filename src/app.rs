@@ -24,8 +24,23 @@ pub struct App<'a> {
 
 impl<'a> ApplicationHandler for App<'a> {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        // Put the window on the monitor `--connector` names. With `Borderless(None)` the
+        // compositor picks one (the focused output), and on a multi-monitor setup that can be
+        // a different refresh rate than the one being measured.
+        let monitor = self.args.connector.as_deref().and_then(|name| {
+            let found = el
+                .available_monitors()
+                .find(|m| m.name().as_deref() == Some(name));
+            if found.is_none() {
+                eprintln!(
+                    "WARN: no monitor named '{name}' to place the window on, the compositor \
+                     will choose one"
+                );
+            }
+            found
+        });
         let attributes =
-            WindowAttributes::default().with_fullscreen(Some(Fullscreen::Borderless(None)));
+            WindowAttributes::default().with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         let window = Arc::new(el.create_window(attributes).unwrap());
         self.state = Some(pollster::block_on(State::new(
             window,

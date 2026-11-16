@@ -212,6 +212,133 @@ pub struct FramePacingRecord {
     pub flip_latency_ms: Option<f32>,
 }
 
+/// Frames used to measure the real scanout period before the tracker locks.
+const TRACK_CAL_FRAMES: u32 = 64;
+/// A calibration frame counts toward the period only if its per-period time is within this
+/// fraction of the median (0.5 % = 30 us at 165 Hz, well above clock jitter of a few us).
+const TRACK_CAL_OUTLIER: f64 = 0.005;
+/// Phase gain of the tracking loop. About 1/50 frame: slow enough that a compositor stall or
+/// a few late frames still show up as drift, fast enough to follow a slow thermal change.
+const TRACK_ALPHA: f64 = 0.02;
+/// Frequency gain, `alpha² / 4` (critically damped).
+const TRACK_BETA: f64 = TRACK_ALPHA * TRACK_ALPHA / 4.0;
+/// A phase error above this (0.5 ms) is a real displacement, e.g. after a GPU-bound stall, not
+/// clock noise. The phase loop re-locks faster so the score recovers in tens of frames.
+const TRACK_RELOCK_NS: f64 = 500_000.0;
+const TRACK_RELOCK_ALPHA: f64 = 0.2;
+/// The frequency loop only learns from errors this small (20 us). A real clock is steady to a
+/// few us per frame, so a bigger error is a stall or a late frame, not a period change.
+const TRACK_FREQ_CLAMP_NS: f64 = 20_000.0;
+/// The tracked period never leaves the calibrated one by more than this (0.2 %).
+const TRACK_MAX_DEV_PPM: f64 = 2000.0;
+
+/// The scanout period from per-period samples: the mean of the samples within
+/// [`TRACK_CAL_OUTLIER`] of their median. A plain mean lets one frame that landed off the
+/// vblank grid (say 2 ms late, which `round()` still counts as one period) skew the period
+/// by tens of us, and the tracker then takes about a minute to learn it back.
+fn robust_period(samples: &mut [f64]) -> f64 {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let median = samples[samples.len() / 2];
+    let (sum, n) = samples
+        .iter()
+        .filter(|p| (**p - median).abs() <= median * TRACK_CAL_OUTLIER)
+        .fold((0.0, 0u32), |(s, n), p| (s + p, n + 1));
+    if n == 0 {
+        median
+    } else {
+        sum / n as f64
+    }
+}
+
+/// Follows the display's real scanout period.
+///
+/// The mode's nominal refresh can be off from what the display engine actually produces
+/// (165.000 Hz in the mode timings against 164.853 Hz measured). Graded against the nominal
+/// grid that 0.09 % error moves the phase by 5.5 us every frame, so `phase_drift` sweeps the
+/// whole period every ~1100 frames and `sync` becomes a 0..100..0 triangle wave that averages
+/// 50 however clean the pacing is.
+///
+/// The tracker measures the period over the first [`TRACK_CAL_FRAMES`] frames, then runs a
+/// small second-order PLL on top. The drift it reports is the one-step prediction error of
+/// that loop, so jitter, missed slots and late frames still show, and a constant clock
+/// offset does not.
+struct PeriodTracker {
+    enabled: bool,
+    nominal_ns: f64,
+    /// Time per period (`delta / mult`) of each calibration frame.
+    cal_samples: Vec<f64>,
+    period_ns: f64,
+    /// Period measured at lock; the tracked period is kept within `TRACK_MAX_DEV_PPM` of it.
+    cal_period_ns: f64,
+    grid_ns: f64,
+    locked: bool,
+}
+
+impl PeriodTracker {
+    fn new(nominal_ns: f64, enabled: bool) -> Self {
+        Self {
+            enabled,
+            nominal_ns,
+            cal_samples: Vec::with_capacity(TRACK_CAL_FRAMES as usize),
+            period_ns: nominal_ns,
+            cal_period_ns: nominal_ns,
+            grid_ns: 0.0,
+            locked: false,
+        }
+    }
+
+    /// Back to calibrating (clock discontinuity: DPMS wakeup, VT switch, long stall).
+    fn reset(&mut self) {
+        *self = Self::new(self.nominal_ns, self.enabled);
+    }
+
+    /// Feeds one presentation. Returns the signed drift in ns once locked, `None` while it is
+    /// still calibrating or switched off (the caller then keeps the nominal-grid drift).
+    fn update(&mut self, ts_ns: u64, delta_ns: u64) -> Option<i64> {
+        if !self.enabled || self.nominal_ns <= 0.0 {
+            return None;
+        }
+        let mult = (delta_ns as f64 / self.period_ns).round().max(1.0);
+        if !self.locked {
+            self.cal_samples.push(delta_ns as f64 / mult);
+            if self.cal_samples.len() >= TRACK_CAL_FRAMES as usize {
+                self.period_ns = robust_period(&mut self.cal_samples);
+                self.cal_period_ns = self.period_ns;
+                self.grid_ns = ts_ns as f64;
+                self.locked = true;
+                let ppm = (self.period_ns / self.nominal_ns - 1.0) * 1e6;
+                eprintln!(
+                    "Period calibration:      measured {:.4}ms ({:.3}Hz) vs nominal {:.4}ms \
+                     ({:.3}Hz), {:+.0} ppm; phase and sync are graded against the measured period",
+                    self.period_ns / 1e6,
+                    1e9 / self.period_ns,
+                    self.nominal_ns / 1e6,
+                    1e9 / self.nominal_ns,
+                    ppm,
+                );
+            }
+            return None;
+        }
+        self.grid_ns += mult * self.period_ns;
+        let err = ts_ns as f64 - self.grid_ns;
+        let alpha = if err.abs() > TRACK_RELOCK_NS {
+            TRACK_RELOCK_ALPHA
+        } else {
+            TRACK_ALPHA
+        };
+        self.grid_ns += alpha * err;
+        // A stall must not kick the period: learn only from small errors on single-period
+        // frames, and stay within a narrow band around the calibrated value.
+        if mult == 1.0 {
+            let f_err = err.clamp(-TRACK_FREQ_CLAMP_NS, TRACK_FREQ_CLAMP_NS);
+            let max_dev = self.cal_period_ns * TRACK_MAX_DEV_PPM * 1e-6;
+            self.period_ns = (self.period_ns + TRACK_BETA * f_err)
+                .clamp(self.cal_period_ns - max_dev, self.cal_period_ns + max_dev);
+        }
+        Some(err.round() as i64)
+    }
+}
+
 /// Stateful per-frame pacing analyzer driven by hardware presentation timestamps.
 ///
 /// Maintains a phase accumulator so drift is always measured against the *nearest*
@@ -259,6 +386,9 @@ pub struct PacingAnalyzer {
     /// (all flip events share the same epoch), cleared on discontinuity so a
     /// compositor restart re-anchors cleanly.
     hw_vblank_anchor_ns: Option<u64>,
+    /// Measures the real scanout period (see [`PeriodTracker`]). Off unless
+    /// [`with_period_tracking`](Self::with_period_tracking) was called.
+    tracker: PeriodTracker,
 }
 
 impl PacingAnalyzer {
@@ -278,7 +408,15 @@ impl PacingAnalyzer {
             last_phase_drift_ns: None,
             last_vblank_mul: 1,
             hw_vblank_anchor_ns: None,
+            tracker: PeriodTracker::new(frame_budget_ms as f64 * 1_000_000.0, false),
         }
+    }
+
+    /// Grades phase drift and sync against the display's measured period instead of the
+    /// nominal one. The first [`TRACK_CAL_FRAMES`] frames still use the nominal grid.
+    pub fn with_period_tracking(mut self) -> Self {
+        self.tracker.enabled = true;
+        self
     }
 
     /// Ingests one frame's timing data and returns a fully-populated pacing record.
@@ -323,6 +461,7 @@ impl PacingAnalyzer {
         let delta_ms = delta_ns as f32 / 1_000_000.0;
 
         if delta_ms <= 0.0 || delta_ms >= 1000.0 {
+            self.tracker.reset();
             self.phase_origin_ns = None;
             self.hw_vblank_anchor_ns = None;
             self.prev_delta_ms = None;
@@ -337,6 +476,7 @@ impl PacingAnalyzer {
         // phantom drift because `nearest_vblank_count` jumps by hundreds of periods
         // yet the origin stays pinned to the pre-gap timestamp.
         if delta_ms > ideal_ms * 3.0 {
+            self.tracker.reset();
             self.phase_origin_ns = None;
             self.hw_vblank_anchor_ns = None;
         }
@@ -390,6 +530,8 @@ impl PacingAnalyzer {
 
         // Signed drift: positive = late (after the vblank edge), negative = early.
         let drift_ns = ts_ns as i64 - ideal_ts_ns;
+        // against the measured period once the tracker has locked
+        let drift_ns = self.tracker.update(ts_ns, delta_ns).unwrap_or(drift_ns);
         let drift_ms = drift_ns as f32 / 1_000_000.0;
 
         let half_period_ms = ideal_ms / 2.0;

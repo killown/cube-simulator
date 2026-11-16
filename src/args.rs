@@ -62,6 +62,20 @@ pub struct Args {
     /// Maximum cube count to probe in benchmark mode (default: 64).
     #[arg(long, default_value_t = 64)]
     pub bench_max: u32,
+    /// Fail a benchmark step when its mean sync score (0-100) over the measurement window is
+    /// below this value, e.g. `--bench-sync 90` passes a mean of 90.0 and fails 89.9.
+    ///
+    /// The sweep stops at the first failing step, like a yellow or red trigger. Needs
+    /// `--bench-secs`.
+    #[arg(long, value_name = "SCORE", value_parser = parse_sync_threshold, requires = "bench_secs")]
+    pub bench_sync: Option<f32>,
+    /// Room time for `--bench-sync`, in seconds (default 1).
+    ///
+    /// Like `--bench-warmup`, the first seconds of every step's measurement window are not
+    /// scored, so the sync score can settle after the cube count changes. Each step runs this
+    /// much longer, so the gate still sees the whole window. Ignored without `--bench-sync`.
+    #[arg(long, value_name = "SECS", default_value_t = 1.0)]
+    pub bench_sync_room: f32,
     /// Override the automatic shader selection.
     ///
     /// Accepted values: `high` (raymarched SDF, full quality) or
@@ -127,4 +141,14 @@ pub struct Args {
     /// times, by default they are discarded and the run reports no pacing data.
     #[arg(long, default_value_t = false)]
     pub allow_sw_timestamps: bool,
+}
+
+/// `--bench-sync` value: a number from 0 to 100.
+fn parse_sync_threshold(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| format!("`{s}` is not a number"))?;
+    if (0.0..=100.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{v} is outside 0..=100"))
+    }
 }
