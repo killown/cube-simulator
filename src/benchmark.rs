@@ -3,7 +3,7 @@ use std::time::Instant;
 /// Trigger that ended a benchmark step early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BenchTrigger {
-    /// One frame stayed on screen for [`FREEZE_MS`] or longer.
+    /// One frame stayed on screen [`FREEZE_MS`] longer than usual.
     Freeze,
     /// The red filled diamond, visible stutter, stayed lit for [`RED_HOLD_SECS`].
     Red,
@@ -225,7 +225,8 @@ const SETTLE_SECS_MIN: f32 = 0.25;
 /// to the player at any refresh rate.
 const RED_HOLD_SECS: f32 = 1.0;
 
-/// A single frame on screen this long is a freeze the player sees.
+/// A single frame on screen this much longer than usual is a freeze the player sees. Compared
+/// with the frames before it, so a low but even frame rate is not a freeze.
 const FREEZE_MS: f32 = 100.0;
 
 impl BenchmarkState {
@@ -382,15 +383,15 @@ impl BenchmarkState {
     }
 
     /// Called every rendered frame. `red` says whether the red marker is lit.
-    /// `longest_ms` is the longest time a frame
-    /// presented since the last call left the one before it on screen.
+    /// `extra_ms` is how much longer than usual a frame stayed on screen, the worst one since
+    /// the last call.
     ///
     /// A step ends only on what a player notices: red lit for [`RED_HOLD_SECS`], or one freeze
     /// of [`FREEZE_MS`]. Yellow is a marker on screen and never ends a step.
     ///
     /// Returns `true` when the benchmark has just transitioned to done, so the
     /// caller knows to request an event-loop exit after this frame.
-    pub fn tick(&mut self, red: bool, longest_ms: f32) -> bool {
+    pub fn tick(&mut self, red: bool, extra_ms: f32) -> bool {
         if self.done {
             return false;
         }
@@ -438,9 +439,9 @@ impl BenchmarkState {
                 .red_since
                 .map_or(0.0, |t| now.duration_since(t).as_secs_f32());
 
-            let trigger = if longest_ms >= FREEZE_MS {
+            let trigger = if extra_ms >= FREEZE_MS {
                 eprintln!(
-                    "[BENCH] {} cubes - the picture froze for {longest_ms:.0}ms, ending step",
+                    "[BENCH] {} cubes - the picture froze {extra_ms:.0}ms longer than usual, ending step",
                     self.current_cubes
                 );
                 Some(BenchTrigger::Freeze)

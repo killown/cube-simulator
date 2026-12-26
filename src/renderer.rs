@@ -11,7 +11,7 @@ use crate::flip_tracker::FlipTracker;
 use crate::gpu_tier::GpuTier;
 use crate::gpu_timer::GpuTimer;
 use crate::metrics::{
-    FrameMetrics, PacingAnalyzer, Unevenness, write_csv_row, write_frame_log_row, write_json_row,
+    FrameMetrics, PacingAnalyzer, Unevenness, VISIBLE_MS, write_csv_row, write_frame_log_row, write_json_row,
 };
 use crate::pll::{PllController, PllDiagnostics};
 use crate::uniforms::{ShaderUniforms, UniformBinding};
@@ -983,7 +983,7 @@ impl<'a> State<'a> {
         }
 
         let mut wsi_delta_ms: Option<f32> = None;
-        let mut longest_ms = 0.0f32;
+        let mut worst_extra_ms = 0.0f32;
         let mut pacing_record = None;
         for (now_ns, sub, vsync) in samples {
             // A VSYNC-flagged presentation time is a true vblank edge.
@@ -997,7 +997,6 @@ impl<'a> State<'a> {
                 now_ns.saturating_sub(prev) as f32 / 1_000_000.0
             });
             self.last_pres_ts = Some(now_ns);
-            longest_ms = longest_ms.max(delta.unwrap_or(0.0));
 
             // Compute a raw vblank multiplier directly from the WSI delta
             // before feeding it into the pacing analyzer. The analyzer may
@@ -1111,7 +1110,9 @@ impl<'a> State<'a> {
                 }
             }
 
-            if delta.is_some_and(|ms| self.unevenness.push(ms)) {
+            let extra_ms = delta.map_or(0.0, |ms| self.unevenness.push(ms));
+            worst_extra_ms = worst_extra_ms.max(extra_ms);
+            if extra_ms >= VISIBLE_MS {
                 self.last_stutter = Some(std::time::Instant::now());
                 self.stutter_decay = 1.0;
             }
@@ -1183,7 +1184,7 @@ impl<'a> State<'a> {
         if let Some(bench) = self.benchmark.as_mut() {
             let was_measuring = bench.is_measuring();
             let prev_cubes = bench.current_cubes;
-            let just_done = bench.tick(self.stutter_decay > 0.0, longest_ms);
+            let just_done = bench.tick(self.stutter_decay > 0.0, worst_extra_ms);
 
             if just_done {
                 self.benchmark_done = true;
@@ -1196,6 +1197,7 @@ impl<'a> State<'a> {
                     self.pacing_decay = 0.0;
                     self.stutter_decay = 0.0;
                     self.last_stutter = None;
+                    self.unevenness = Unevenness::default();
                     self.last_micro_vblank_mul = 0;
                     self.miss_run = 0;
                 }

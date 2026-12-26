@@ -614,7 +614,7 @@ impl PacingAnalyzer {
 
 /// A frame that stays on screen this much longer than usual is a stutter the player sees.
 /// From a test by eye at 165 Hz: 12 ms was never noticed, 30 ms sometimes, 48 ms nearly always.
-const VISIBLE_MS: f32 = 45.0;
+pub const VISIBLE_MS: f32 = 45.0;
 /// Frames that say what is usual right now.
 const USUAL_FRAMES: usize = 32;
 
@@ -626,14 +626,14 @@ pub struct Unevenness {
 }
 
 impl Unevenness {
-    /// Takes how long a frame was on screen, says whether that was a visible stutter.
-    pub fn push(&mut self, ms: f32) -> bool {
-        let stutter = self.usual().is_some_and(|usual| ms - usual >= VISIBLE_MS);
+    /// Takes how long a frame was on screen, returns how much longer than usual that was.
+    pub fn push(&mut self, ms: f32) -> f32 {
+        let extra = self.usual().map_or(0.0, |usual| ms - usual);
         if self.recent.len() == USUAL_FRAMES {
             self.recent.pop_front();
         }
         self.recent.push_back(ms);
-        stutter
+        extra
     }
 
     /// The lower quartile, so it holds even when every second frame is late.
