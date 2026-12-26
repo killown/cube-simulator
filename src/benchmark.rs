@@ -5,7 +5,7 @@ use std::time::Instant;
 pub enum BenchTrigger {
     /// One frame stayed on screen for [`FREEZE_MS`] or longer.
     Freeze,
-    /// The red filled diamond, `EMA(vblank_mul) > 1.15`, stayed lit for [`RED_HOLD_SECS`].
+    /// The red filled diamond, visible stutter, stayed lit for [`RED_HOLD_SECS`].
     Red,
     /// The step's mean sync score fell below the `--bench-sync` threshold. Unlike freeze and
     /// red this is judged on the whole measurement window, not on a streak of frames.
@@ -67,7 +67,7 @@ pub struct BenchScore {
 const POINTS_PER_CLEAN_CUBE: u32 = 100;
 /// Multiplier on the trigger cube count for a visible freeze.
 const FREEZE_TRIGGER_MULTIPLIER: u32 = 40;
-/// Multiplier on the trigger cube count for a red (sustained EMA pressure).
+/// Multiplier on the trigger cube count for a red (lasting stutter).
 const RED_TRIGGER_MULTIPLIER: u32 = 10;
 /// Multiplier on the trigger cube count for a sync failure (`--bench-sync`).
 const SYNC_TRIGGER_MULTIPLIER: u32 = 40;
@@ -369,8 +369,8 @@ impl BenchmarkState {
         mean < threshold
     }
 
-    /// Called every rendered frame. `red` says whether the red marker is lit at full strength,
-    /// `None` when nothing new was presented. `longest_ms` is the longest time a frame
+    /// Called every rendered frame. `red` says whether the red marker is lit.
+    /// `longest_ms` is the longest time a frame
     /// presented since the last call left the one before it on screen.
     ///
     /// A step ends only on what a player notices: red lit for [`RED_HOLD_SECS`], or one freeze
@@ -378,7 +378,7 @@ impl BenchmarkState {
     ///
     /// Returns `true` when the benchmark has just transitioned to done, so the
     /// caller knows to request an event-loop exit after this frame.
-    pub fn tick(&mut self, red: Option<bool>, longest_ms: f32) -> bool {
+    pub fn tick(&mut self, red: bool, longest_ms: f32) -> bool {
         if self.done {
             return false;
         }
@@ -417,12 +417,10 @@ impl BenchmarkState {
                 .duration_since(self.measure_start.unwrap())
                 .as_secs_f32();
 
-            match red {
-                Some(true) => {
-                    self.red_since.get_or_insert(now);
-                }
-                Some(false) => self.red_since = None,
-                None => {}
+            if red {
+                self.red_since.get_or_insert(now);
+            } else {
+                self.red_since = None;
             }
             let red_secs = self
                 .red_since

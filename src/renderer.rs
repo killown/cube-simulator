@@ -11,7 +11,7 @@ use crate::flip_tracker::FlipTracker;
 use crate::gpu_tier::GpuTier;
 use crate::gpu_timer::GpuTimer;
 use crate::metrics::{
-    FrameMetrics, PacingAnalyzer, write_csv_row, write_frame_log_row, write_json_row,
+    FrameMetrics, PacingAnalyzer, Unevenness, write_csv_row, write_frame_log_row, write_json_row,
 };
 use crate::pll::{PllController, PllDiagnostics};
 use crate::uniforms::{ShaderUniforms, UniformBinding};
@@ -57,18 +57,11 @@ pub struct State<'a> {
     frame_log_file: Option<File>,
     args: Args,
     current_uniforms: ShaderUniforms,
-    /// Per-frame decaying stutter intensity. Set to `1.0` when a frame is
-    /// detected as dropped or jitter exceeds the configured threshold,
-    /// decremented by `STUTTER_DECAY_RATE` each frame toward `0.0`.
+    /// Red marker, 1.0 at a visible stutter and back to 0.0 after `RED_LIT_SECS`.
     stutter_decay: f32,
-    /// Exponential moving average of `vblank_mul` sampled each frame from
-    /// `FramePacingRecord`.  Tracks sustained delivery pressure: `1.0` = perfect
-    /// on-time delivery, `2.0` = every frame costs two vblanks.  The EMA
-    /// smooths over isolated spikes so only regime-level badness triggers yellow.
-    vblank_mul_ema: f32,
-    /// Decaying compositor-pressure indicator.  Set to `1.0` when
-    /// `vblank_mul_ema` exceeds the `PACING_EMA_THRESHOLD`, decays at
-    /// `PACING_DECAY_RATE` per frame when delivery recovers.
+    last_stutter: Option<std::time::Instant>,
+    unevenness: Unevenness,
+    /// Yellow marker, 1.0 at a run of missed vblanks, decays at `PACING_DECAY_RATE`.
     pacing_decay: f32,
     /// Active benchmark state machine, `None` when not in `--bench-secs` mode.
     pub benchmark: Option<BenchmarkState>,
@@ -561,7 +554,8 @@ impl<'a> State<'a> {
             args,
             current_uniforms: initial_uniforms,
             stutter_decay: 0.0,
-            vblank_mul_ema: 1.0,
+            last_stutter: None,
+            unevenness: Unevenness::default(),
             pacing_decay: 0.0,
             benchmark,
             benchmark_done: false,
@@ -668,31 +662,20 @@ impl<'a> State<'a> {
         self.last_frame_time = frame_start;
         self.verify_refresh();
 
-        // RED  (stutter_decay):  severe regime, EMA(vblank_mul) > 1.15.
-        //   Lingers ~45 frames so a bad run leaves a long-lasting red ghost.
-        const STUTTER_DECAY_RATE: f32 = 1.0 / 45.0;
+        // RED (stutter_decay): how long one visible stutter keeps the marker lit. It only
+        // stays on when stutters keep coming.
+        const RED_LIT_SECS: f32 = 0.5;
         // YELLOW (pacing_decay): sustained miss run, not a single vblank miss.
         //   Fades quickly (~30 frames) so it reads as a momentary ping, not an alarm.
         const PACING_DECAY_RATE: f32 = 1.0 / 30.0;
-        // EMA smoothing: α=0.02 gives a ~35-frame half-life. Slower than 0.05
-        // so a single stray overrun moves the EMA by only ~2%, not ~5%, and a
-        // scheduler hiccup cannot drag it over the threshold on its own.
-        const PACING_EMA_ALPHA: f32 = 0.02;
-        // Fire red once the rolling mean vblank cost exceeds 1.15×.
-        // 1.15 corresponds to roughly 1 dropped frame every 7 frames, a
-        // clearly degraded regime without penalising isolated one-off drops.
-        const PACING_EMA_THRESHOLD: f32 = 1.15;
         // Consecutive raw vblank misses required before the yellow trigger
         // fires. A one-off 2× frame from scheduler noise needs a second miss
         // adjacent to it to count.
         const YELLOW_MISS_RUN: u32 = 2;
 
-        // Decay both markers unconditionally, trigger paths only set them to 1.0.
-        // stutter_decay (red) is set in the HW pacing block below on EMA breach,
-        // or in the CPU fallback on threshold breach.
-        // pacing_decay (yellow) is set once a consecutive run of misses crosses
-        // YELLOW_MISS_RUN.
-        self.stutter_decay = (self.stutter_decay - STUTTER_DECAY_RATE).max(0.0);
+        self.stutter_decay = self.last_stutter.map_or(0.0, |t| {
+            (1.0 - t.elapsed().as_secs_f32() / RED_LIT_SECS).max(0.0)
+        });
         self.pacing_decay = (self.pacing_decay - PACING_DECAY_RATE).max(0.0);
         self.any_vblank_miss_this_frame = false;
 
@@ -993,11 +976,11 @@ impl<'a> State<'a> {
             // Threshold breach is the only coarse proxy available.
             self.last_pres_ts = None;
             if total_frame_delta > self.args.threshold {
+                self.last_stutter = Some(std::time::Instant::now());
                 self.stutter_decay = 1.0;
             }
         }
 
-        let samples_empty = samples.is_empty();
         let mut wsi_delta_ms: Option<f32> = None;
         let mut longest_ms = 0.0f32;
         let mut pacing_record = None;
@@ -1127,9 +1110,8 @@ impl<'a> State<'a> {
                 }
             }
 
-            self.vblank_mul_ema = PACING_EMA_ALPHA * raw_vblank_mul as f32
-                + (1.0 - PACING_EMA_ALPHA) * self.vblank_mul_ema;
-            if self.vblank_mul_ema > PACING_EMA_THRESHOLD {
+            if delta.is_some_and(|ms| self.unevenness.push(ms)) {
+                self.last_stutter = Some(std::time::Instant::now());
                 self.stutter_decay = 1.0;
             }
 
@@ -1200,8 +1182,7 @@ impl<'a> State<'a> {
         if let Some(bench) = self.benchmark.as_mut() {
             let was_measuring = bench.is_measuring();
             let prev_cubes = bench.current_cubes;
-            let red = (!samples_empty).then_some(self.stutter_decay >= 1.0);
-            let just_done = bench.tick(red, longest_ms);
+            let just_done = bench.tick(self.stutter_decay > 0.0, longest_ms);
 
             if just_done {
                 self.benchmark_done = true;
@@ -1213,7 +1194,7 @@ impl<'a> State<'a> {
                 if bench.current_cubes != prev_cubes {
                     self.pacing_decay = 0.0;
                     self.stutter_decay = 0.0;
-                    self.vblank_mul_ema = 1.0;
+                    self.last_stutter = None;
                     self.last_micro_vblank_mul = 0;
                     self.miss_run = 0;
                 }
