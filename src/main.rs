@@ -35,6 +35,14 @@ fn main() {
         std::process::exit(1);
     }
 
+    if args.bench_secs.is_some() && args.bench_start > args.bench_max {
+        eprintln!(
+            "Error: --bench-start ({}) must not be above --bench-max ({})",
+            args.bench_start, args.bench_max
+        );
+        std::process::exit(1);
+    }
+
     let drm_info = drm::query();
 
     match (&args.connector, &drm_info) {

@@ -167,6 +167,8 @@ pub struct BenchmarkState {
     /// remaining measurement time is always at least
     /// [`MIN_MEASURED_SECS`].
     settle_secs: f32,
+    /// First cube count to probe.
+    start_cubes: u32,
     /// Highest cube count to probe before declaring a clean pass.
     max_cubes: u32,
 
@@ -264,13 +266,14 @@ impl BenchmarkState {
 
         let now = Instant::now();
         eprintln!(
-            "\n[BENCH] Starting sweep: 1..={max_cubes} cubes, {step_secs}s/step, \
+            "\n[BENCH] Starting sweep: up to {max_cubes} cubes, {step_secs}s/step, \
              {warmup_secs}s warmup, {settle_secs:.2}s settle"
         );
         Self {
             step_secs,
             warmup_secs,
             settle_secs,
+            start_cubes: 1,
             max_cubes,
             current_cubes: 1,
             step_start: now,
@@ -286,6 +289,16 @@ impl BenchmarkState {
             results: Vec::new(),
             done: false,
         }
+    }
+
+    /// Starts the sweep at `cubes` instead of 1.
+    pub fn with_start(mut self, cubes: u32) -> Self {
+        self.start_cubes = cubes;
+        self.current_cubes = cubes;
+        if cubes > 1 {
+            eprintln!("[BENCH] starting at {cubes} cubes");
+        }
+        self
     }
 
     /// Fails any step whose mean sync score over the measurement window is below `threshold`
@@ -573,7 +586,9 @@ impl BenchmarkState {
                 );
 
                 let safe_count = r.cube_count.saturating_sub(1);
-                if safe_count == 0 {
+                if self.start_cubes > 1 && r.cube_count == self.start_cubes {
+                    println!("\n  ⚠  Failed at the first count tested, use a lower --bench-start.");
+                } else if safe_count == 0 {
                     println!("\n  ⚠  Compositor could not sustain even 1 cube without pressure.");
                 } else {
                     println!("\n  ➜  Maximum safe cube count: {safe_count}");
@@ -582,6 +597,11 @@ impl BenchmarkState {
         }
 
         // ── Score ─────────────────────────────────────────────────────────
+        if self.start_cubes > 1 {
+            println!("\n  No score: the sweep started at {} cubes.", self.start_cubes);
+            println!("══════════════════════════════════════════\n");
+            return;
+        }
         let score = BenchScore::compute(&self.results);
         println!("\n──────────────────────────────────────────");
         println!("  SCORE");

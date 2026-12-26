@@ -46,7 +46,7 @@ pub struct Args {
     pub latency: u32,
     /// Enable compositor stress benchmark mode.
     ///
-    /// Tests cube counts 1, 2, 3, … N seconds each. The first `--bench-warmup`
+    /// Tests cube counts from `--bench-start` up, N seconds each. The first `--bench-warmup`
     /// seconds of every step are discarded so compositor startup jitter does not
     /// pollute the signal. Stops and reports results on stutter a player would notice:
     /// the red diamond lit for a full second, or a single freeze of 100 ms or more.
@@ -59,6 +59,9 @@ pub struct Args {
     /// `--bench-secs`.
     #[arg(long, default_value_t = 2)]
     pub bench_warmup: u64,
+    /// Cube count the sweep starts at (default: 1).
+    #[arg(long, value_name = "CUBES", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub bench_start: u32,
     /// Maximum cube count to probe in benchmark mode (default: 64).
     #[arg(long, default_value_t = 64)]
     pub bench_max: u32,

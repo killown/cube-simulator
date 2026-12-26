@@ -424,10 +424,9 @@ impl<'a> State<'a> {
             Some(f)
         });
 
-        // In benchmark mode the initial cube count is always 1, the machine
-        // drives `current_cubes` forward from there.
+        // In benchmark mode the machine drives `current_cubes` forward from here.
         let initial_cube_count = if args.bench_secs.is_some() {
-            1
+            args.bench_start
         } else {
             args.cubes
         };
@@ -506,6 +505,7 @@ impl<'a> State<'a> {
             .bench_secs
             .map(|secs| {
                 BenchmarkState::new(secs, args.bench_warmup, args.bench_max)
+                    .with_start(args.bench_start)
                     .with_sync_threshold(args.bench_sync)
                     .with_sync_room(args.bench_sync_room)
             });
