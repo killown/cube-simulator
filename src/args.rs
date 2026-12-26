@@ -63,6 +63,9 @@ pub struct Args {
     #[arg(long, value_name = "CUBES", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub bench_start: u32,
     /// Cubes added after each step (default: 1).
+    ///
+    /// Above 1 they come in one by one, 10 per second, so the GPU load keeps changing. Stutter
+    /// counts during that climb too, only the start of the run has a warmup.
     #[arg(long, value_name = "CUBES", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub bench_step: u32,
     /// Maximum cube count to probe in benchmark mode (default: 64).

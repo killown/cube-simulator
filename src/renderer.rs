@@ -1193,7 +1193,8 @@ impl<'a> State<'a> {
                 // to the previous cube count, otherwise a red/yellow pulse at
                 // the tail of step N fires the trigger on the first measured
                 // frame of step N+1 before any of its own data exists.
-                if bench.current_cubes != prev_cubes {
+                // On a climb it is one stretch, stutter carries over from cube to cube.
+                if bench.current_cubes != prev_cubes && !bench.climbs() {
                     self.pacing_decay = 0.0;
                     self.stutter_decay = 0.0;
                     self.last_stutter = None;

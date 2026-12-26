@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Trigger that ended a benchmark step early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +138,8 @@ enum StepPhase {
     Settling,
     /// Settle window elapsed, signals now count.
     Measuring,
+    /// `--bench-step`: cubes come in one by one, signals count here too.
+    Climbing,
 }
 
 /// Drives the benchmark state machine across a cube-count sweep.
@@ -171,6 +173,8 @@ pub struct BenchmarkState {
     start_cubes: u32,
     /// Cubes added after each step.
     step_cubes: u32,
+    /// Cube count the current climb started from.
+    climb_from: u32,
     /// Highest cube count to probe before declaring a clean pass.
     max_cubes: u32,
 
@@ -220,6 +224,9 @@ const SETTLE_SECS_DEFAULT: f32 = 1.0;
 /// to afford the default, below this the EMA cannot converge and the filter
 /// stops doing useful work, so the run is aborted instead.
 const SETTLE_SECS_MIN: f32 = 0.25;
+
+/// Time between two cubes on the way to the next step.
+const CLIMB_SECS: f32 = 0.1;
 
 /// How long red must stay lit to end a step. In seconds, not frames, so it means the same
 /// to the player at any refresh rate.
@@ -278,6 +285,7 @@ impl BenchmarkState {
             settle_secs,
             start_cubes: 1,
             step_cubes: 1,
+            climb_from: 1,
             max_cubes,
             current_cubes: 1,
             step_start: now,
@@ -305,11 +313,12 @@ impl BenchmarkState {
         self
     }
 
-    /// Adds `cubes` after each step instead of 1.
+    /// Adds `cubes` after each step instead of 1. They come in one by one, so the GPU load
+    /// keeps changing, and stutter on the way counts.
     pub fn with_step(mut self, cubes: u32) -> Self {
         self.step_cubes = cubes;
         if cubes > 1 {
-            eprintln!("[BENCH] adding {cubes} cubes each step");
+            eprintln!("[BENCH] adding {cubes} cubes each step, one every {CLIMB_SECS}s");
         }
         self
     }
@@ -424,8 +433,8 @@ impl BenchmarkState {
             }
         }
 
-        // ── Signal detection (measurement window only) ─────────────────────
-        if self.phase == StepPhase::Measuring {
+        // ── Signal detection (climb and measurement window only) ───────────
+        if self.phase == StepPhase::Climbing || self.phase == StepPhase::Measuring {
             let measured_secs = now
                 .duration_since(self.measure_start.unwrap())
                 .as_secs_f32();
@@ -458,6 +467,22 @@ impl BenchmarkState {
                 self.record_step(measured_secs, trigger);
                 self.done = true;
                 return true;
+            }
+
+            if self.phase == StepPhase::Climbing {
+                let climbed = (measured_secs / CLIMB_SECS) as u32;
+                let target = self.climb_from + self.step_cubes;
+                self.current_cubes = (self.climb_from + climbed).min(target);
+                if self.current_cubes == target {
+                    // The climb was the warmup, only the measurement window is left.
+                    self.phase = StepPhase::Measuring;
+                    self.step_start = now
+                        - Duration::from_secs_f32(self.warmup_secs as f32 + self.settle_secs);
+                    self.measure_start = Some(now);
+                    self.measuring_since = Some(now);
+                    eprintln!("[BENCH] {target} cubes - reached, measuring…");
+                }
+                return false;
             }
 
             // Step timer expired, clean pass for this cube count. With a sync gate the step
@@ -499,7 +524,19 @@ impl BenchmarkState {
 
     /// Advances to the next cube count, resetting all per-step state.
     fn advance_step(&mut self, now: Instant) {
-        self.current_cubes += self.step_cubes;
+        if self.step_cubes > 1 {
+            self.climb_from = self.current_cubes;
+            self.phase = StepPhase::Climbing;
+            self.measure_start = Some(now);
+            self.red_since = None;
+            self.reset_sync_stats();
+            eprintln!(
+                "[BENCH] Climbing to {} cubes…",
+                self.climb_from + self.step_cubes
+            );
+            return;
+        }
+        self.current_cubes += 1;
         self.step_start = now;
         self.measure_start = None;
         self.phase = StepPhase::Warmup;
@@ -538,7 +575,12 @@ impl BenchmarkState {
     /// eliminated from the benchmark signal.
     #[inline]
     pub fn is_measuring(&self) -> bool {
-        self.phase == StepPhase::Measuring
+        matches!(self.phase, StepPhase::Measuring | StepPhase::Climbing)
+    }
+
+    /// Whether the cube count changes while stutter is being judged.
+    pub fn climbs(&self) -> bool {
+        self.step_cubes > 1
     }
 
     /// Prints the final human-readable benchmark report to stdout.
