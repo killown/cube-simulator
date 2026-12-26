@@ -499,6 +499,7 @@ impl<'a> State<'a> {
             .map(|secs| {
                 BenchmarkState::new(secs, args.bench_warmup, args.bench_max)
                     .with_start(args.bench_start)
+                    .with_step(args.bench_step)
                     .with_sync_threshold(args.bench_sync)
                     .with_sync_room(args.bench_sync_room)
             });

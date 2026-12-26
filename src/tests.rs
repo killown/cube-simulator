@@ -245,6 +245,7 @@ mod uniforms {
             bench_secs: None,
             bench_warmup: 2,
             bench_start: 1,
+            bench_step: 1,
             bench_max: 64,
             bench_sync: None,
             bench_sync_room: 1.0,

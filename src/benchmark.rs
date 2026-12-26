@@ -169,6 +169,8 @@ pub struct BenchmarkState {
     settle_secs: f32,
     /// First cube count to probe.
     start_cubes: u32,
+    /// Cubes added after each step.
+    step_cubes: u32,
     /// Highest cube count to probe before declaring a clean pass.
     max_cubes: u32,
 
@@ -274,6 +276,7 @@ impl BenchmarkState {
             warmup_secs,
             settle_secs,
             start_cubes: 1,
+            step_cubes: 1,
             max_cubes,
             current_cubes: 1,
             step_start: now,
@@ -297,6 +300,15 @@ impl BenchmarkState {
         self.current_cubes = cubes;
         if cubes > 1 {
             eprintln!("[BENCH] starting at {cubes} cubes");
+        }
+        self
+    }
+
+    /// Adds `cubes` after each step instead of 1.
+    pub fn with_step(mut self, cubes: u32) -> Self {
+        self.step_cubes = cubes;
+        if cubes > 1 {
+            eprintln!("[BENCH] adding {cubes} cubes each step");
         }
         self
     }
@@ -471,7 +483,7 @@ impl BenchmarkState {
                     }
                 }
 
-                if self.current_cubes >= self.max_cubes {
+                if self.current_cubes.saturating_add(self.step_cubes) > self.max_cubes {
                     // Entire sweep completed without a trigger.
                     self.done = true;
                     return true;
@@ -486,7 +498,7 @@ impl BenchmarkState {
 
     /// Advances to the next cube count, resetting all per-step state.
     fn advance_step(&mut self, now: Instant) {
-        self.current_cubes += 1;
+        self.current_cubes += self.step_cubes;
         self.step_start = now;
         self.measure_start = None;
         self.phase = StepPhase::Warmup;
@@ -566,7 +578,7 @@ impl BenchmarkState {
             None => {
                 println!("\n  ✓  Entire sweep completed with NO compositor pressure detected.");
                 println!(
-                    "     The compositor handled all {} cube counts cleanly.",
+                    "     The compositor handled up to {} cubes cleanly.",
                     self.results.last().map_or(0, |r| r.cube_count)
                 );
             }
@@ -583,7 +595,7 @@ impl BenchmarkState {
                     r.measured_secs
                 );
 
-                let safe_count = r.cube_count.saturating_sub(1);
+                let safe_count = clean.last().map_or(0, |c| c.cube_count);
                 if self.start_cubes > 1 && r.cube_count == self.start_cubes {
                     println!("\n  ⚠  Failed at the first count tested, use a lower --bench-start.");
                 } else if safe_count == 0 {
@@ -595,8 +607,8 @@ impl BenchmarkState {
         }
 
         // ── Score ─────────────────────────────────────────────────────────
-        if self.start_cubes > 1 {
-            println!("\n  No score: the sweep started at {} cubes.", self.start_cubes);
+        if self.start_cubes > 1 || self.step_cubes > 1 {
+            println!("\n  No score: the sweep did not test every cube count from 1.");
             println!("══════════════════════════════════════════\n");
             return;
         }

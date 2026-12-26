@@ -62,6 +62,9 @@ pub struct Args {
     /// Cube count the sweep starts at (default: 1).
     #[arg(long, value_name = "CUBES", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub bench_start: u32,
+    /// Cubes added after each step (default: 1).
+    #[arg(long, value_name = "CUBES", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub bench_step: u32,
     /// Maximum cube count to probe in benchmark mode (default: 64).
     #[arg(long, default_value_t = 64)]
     pub bench_max: u32,
