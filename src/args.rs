@@ -48,9 +48,9 @@ pub struct Args {
     ///
     /// Tests cube counts 1, 2, 3, … N seconds each. The first `--bench-warmup`
     /// seconds of every step are discarded so compositor startup jitter does not
-    /// pollute the signal. Stops and reports results when `vblank_mul > 1`
-    /// (yellow ring) or `EMA(vblank_mul) > 1.15` (red diamond) are triggered,
-    /// or when the sweep completes cleanly.
+    /// pollute the signal. Stops and reports results on stutter a player would notice:
+    /// the red diamond lit for a full second, or a single freeze of 100 ms or more.
+    /// Otherwise the sweep completes cleanly.
     #[arg(long)]
     pub bench_secs: Option<u64>,
     /// Seconds to skip at the start of each benchmark step (compositor warmup).
@@ -65,7 +65,7 @@ pub struct Args {
     /// Fail a benchmark step when its mean sync score (0-100) over the measurement window is
     /// below this value, e.g. `--bench-sync 90` passes a mean of 90.0 and fails 89.9.
     ///
-    /// The sweep stops at the first failing step, like a yellow or red trigger. Needs
+    /// The sweep stops at the first failing step, like a freeze or lasting red. Needs
     /// `--bench-secs`.
     #[arg(long, value_name = "SCORE", value_parser = parse_sync_threshold, requires = "bench_secs")]
     pub bench_sync: Option<f32>,

@@ -3,13 +3,11 @@ use std::time::Instant;
 /// Trigger that ended a benchmark step early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BenchTrigger {
-    /// A run of consecutive `vblank_mul > 1` frames (`YELLOW_MISS_RUN` in the
-    /// renderer): the amber-yellow hollow ring. A single isolated overrun no
-    /// longer qualifies, only sustained slipping.
-    Yellow,
-    /// `EMA(vblank_mul) > 1.15`: the red filled diamond, sustained pressure.
+    /// One frame stayed on screen for [`FREEZE_MS`] or longer.
+    Freeze,
+    /// The red filled diamond, `EMA(vblank_mul) > 1.15`, stayed lit for [`RED_HOLD_SECS`].
     Red,
-    /// The step's mean sync score fell below the `--bench-sync` threshold. Unlike yellow and
+    /// The step's mean sync score fell below the `--bench-sync` threshold. Unlike freeze and
     /// red this is judged on the whole measurement window, not on a streak of frames.
     Sync,
 }
@@ -36,9 +34,8 @@ pub struct BenchStepResult {
 /// Each cube count that completes the full measurement window without any
 /// vblank signal contributes a flat `POINTS_PER_CLEAN_CUBE`.  When a trigger
 /// fires, the cube count at which it fired is multiplied by a severity-
-/// dependent factor: yellow (sustained miss run) scores higher than red
-/// (sustained EMA pressure) because a run of misses is still less severe than
-/// a regime of consistent delivery failure.
+/// dependent factor: a freeze scores higher than red because it is one event,
+/// not a regime of consistent delivery failure.
 ///
 /// A perfect sweep, no trigger across all tested cube counts, receives a
 /// flat `PERFECT_BONUS` on top of the clean-pass points, rewarding hardware
@@ -68,8 +65,8 @@ pub struct BenchScore {
 
 /// Points per cube count that passed the full measurement window cleanly.
 const POINTS_PER_CLEAN_CUBE: u32 = 100;
-/// Multiplier on the trigger cube count for a yellow (sustained miss run).
-const YELLOW_TRIGGER_MULTIPLIER: u32 = 40;
+/// Multiplier on the trigger cube count for a visible freeze.
+const FREEZE_TRIGGER_MULTIPLIER: u32 = 40;
 /// Multiplier on the trigger cube count for a red (sustained EMA pressure).
 const RED_TRIGGER_MULTIPLIER: u32 = 10;
 /// Multiplier on the trigger cube count for a sync failure (`--bench-sync`).
@@ -93,7 +90,7 @@ impl BenchScore {
             Some(r) => {
                 let t = r.trigger.unwrap();
                 let mult = match t {
-                    BenchTrigger::Yellow => YELLOW_TRIGGER_MULTIPLIER,
+                    BenchTrigger::Freeze => FREEZE_TRIGGER_MULTIPLIER,
                     BenchTrigger::Red => RED_TRIGGER_MULTIPLIER,
                     BenchTrigger::Sync => SYNC_TRIGGER_MULTIPLIER,
                 };
@@ -181,17 +178,8 @@ pub struct BenchmarkState {
     measure_start: Option<Instant>,
     phase: StepPhase,
 
-    /// Number of frames ingested while in `StepPhase::Measuring`. Reset on
-    /// every step boundary. Used by the renderer to suppress triggers during
-    /// the EMA warmup window at the start of each step.
-    measured_frames: u32,
-
-    /// Consecutive frames on which the current candidate trigger has been
-    /// observed. Reset to zero whenever the candidate signal disappears, so
-    /// a single noisy frame cannot end the step.
-    trigger_streak: u32,
-    /// Candidate trigger observed on the most recent frame, if any.
-    pending_trigger: Option<BenchTrigger>,
+    /// Since when red has been lit without a break, in the measurement window.
+    red_since: Option<Instant>,
 
     /// `--bench-sync`: a step fails when its mean sync score is below this (0-100).
     sync_threshold: Option<f32>,
@@ -229,13 +217,12 @@ const SETTLE_SECS_DEFAULT: f32 = 1.0;
 /// stops doing useful work, so the run is aborted instead.
 const SETTLE_SECS_MIN: f32 = 0.25;
 
-/// Number of consecutive frames a trigger signal must be observed before it
-/// is allowed to end the step. Filters isolated scheduling noise (the exact
-/// failure mode observed at 4 cubes in the field log, where a 1ms shader
-/// budget against a 6ms frame budget produced spurious vblank_mul spikes)
-/// while still ending the step promptly when the compositor is genuinely
-/// under sustained pressure.
-const MIN_TRIGGER_DURATION_FRAMES: u32 = 15;
+/// How long red must stay lit to end a step. In seconds, not frames, so it means the same
+/// to the player at any refresh rate.
+const RED_HOLD_SECS: f32 = 1.0;
+
+/// A single frame on screen this long is a freeze the player sees.
+const FREEZE_MS: f32 = 100.0;
 
 impl BenchmarkState {
     /// Creates a new benchmark starting at 1 cube.
@@ -289,9 +276,7 @@ impl BenchmarkState {
             step_start: now,
             measure_start: None,
             phase: StepPhase::Warmup,
-            measured_frames: 0,
-            trigger_streak: 0,
-            pending_trigger: None,
+            red_since: None,
             sync_threshold: None,
             sync_sum: 0.0,
             sync_min: f32::MAX,
@@ -371,31 +356,16 @@ impl BenchmarkState {
         mean < threshold
     }
 
-    /// Called every frame.  `pacing_decay` carries the yellow (sustained miss
-    /// run) signal and `stutter_decay` carries the red (sustained EMA pressure)
-    /// signal, mirroring the field semantics in `State`.
+    /// Called every rendered frame. `red` says whether the red marker is lit at full strength,
+    /// `None` when nothing new was presented. `longest_ms` is the longest time a frame
+    /// presented since the last call left the one before it on screen.
     ///
-    /// `vblank_mul_ema` is informational only and is no longer used for trigger
-    /// logic here: `stutter_decay` is already set to `1.0` in the renderer
-    /// whenever `vblank_mul_ema > PACING_EMA_THRESHOLD`, so testing the EMA
-    /// again here would double-count the same condition.
-    ///
-    /// A trigger candidate must be observed on [`MIN_TRIGGER_DURATION_FRAMES`]
-    /// consecutive frames before it ends the step, and no trigger can fire
-    /// during the settle window. Together these filter the transient vblank-miss
-    /// spikes produced by compositor scheduling noise (see the 4-cube RED in
-    /// the field log, where the GPU used 1ms of a 6ms budget yet vblank_mul
-    /// reached 8).
+    /// A step ends only on what a player notices: red lit for [`RED_HOLD_SECS`], or one freeze
+    /// of [`FREEZE_MS`]. Yellow is a marker on screen and never ends a step.
     ///
     /// Returns `true` when the benchmark has just transitioned to done, so the
     /// caller knows to request an event-loop exit after this frame.
-    pub fn tick(
-        &mut self,
-        pacing_decay: f32,
-        stutter_decay: f32,
-        _vblank_mul_ema: f32,
-        any_vblank_miss: bool,
-    ) -> bool {
+    pub fn tick(&mut self, red: Option<bool>, longest_ms: f32) -> bool {
         if self.done {
             return false;
         }
@@ -407,9 +377,6 @@ impl BenchmarkState {
         if self.phase == StepPhase::Warmup && step_elapsed >= self.warmup_secs as f64 {
             self.phase = StepPhase::Settling;
             self.measure_start = Some(now);
-            self.measured_frames = 0;
-            self.trigger_streak = 0;
-            self.pending_trigger = None;
             eprintln!(
                 "[BENCH] {} cubes - warmup done, settling {:.2}s…",
                 self.current_cubes, self.settle_secs
@@ -424,9 +391,7 @@ impl BenchmarkState {
                 .unwrap_or(0.0);
             if settle_elapsed >= self.settle_secs {
                 self.phase = StepPhase::Measuring;
-                self.measured_frames = 0;
-                self.trigger_streak = 0;
-                self.pending_trigger = None;
+                self.red_since = None;
                 self.reset_sync_stats();
                 self.measuring_since = Some(now);
                 eprintln!("[BENCH] {} cubes - settled, measuring…", self.current_cubes);
@@ -435,60 +400,40 @@ impl BenchmarkState {
 
         // ── Signal detection (measurement window only) ─────────────────────
         if self.phase == StepPhase::Measuring {
-            // Count ingested frames while measuring so the renderer can gate
-            // triggers during its EMA warmup window and callers can reason
-            // about sample density.
-            self.measured_frames = self.measured_frames.saturating_add(1);
-
             let measured_secs = now
                 .duration_since(self.measure_start.unwrap())
                 .as_secs_f32();
 
-            // Red: sustained EMA pressure, stutter_decay is set to 1.0 in the
-            // renderer whenever vblank_mul_ema > PACING_EMA_THRESHOLD, so a
-            // value ≥ 1.0 here means the EMA threshold was crossed this frame.
-            // Yellow: a sustained run of vblank misses, the renderer gates
-            // this on `YELLOW_MISS_RUN` consecutive raw misses, so a single
-            // scheduler hiccup no longer qualifies.
-            //
-            // Both are candidates only: they must persist for
-            // MIN_TRIGGER_DURATION_FRAMES consecutive frames before firing.
-            let candidate = if stutter_decay >= 1.0 {
+            match red {
+                Some(true) => {
+                    self.red_since.get_or_insert(now);
+                }
+                Some(false) => self.red_since = None,
+                None => {}
+            }
+            let red_secs = self
+                .red_since
+                .map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+
+            let trigger = if longest_ms >= FREEZE_MS {
+                eprintln!(
+                    "[BENCH] {} cubes - the picture froze for {longest_ms:.0}ms, ending step",
+                    self.current_cubes
+                );
+                Some(BenchTrigger::Freeze)
+            } else if red_secs >= RED_HOLD_SECS {
+                eprintln!(
+                    "[BENCH] {} cubes - red for {red_secs:.1}s, ending step",
+                    self.current_cubes
+                );
                 Some(BenchTrigger::Red)
-            } else if pacing_decay >= 1.0 || any_vblank_miss {
-                Some(BenchTrigger::Yellow)
             } else {
                 None
             };
-
-            // Advance or reset the streak. A candidate that differs from the
-            // one already being counted restarts the streak from 1: switching
-            // between yellow and red is not sustained pressure on either.
-            match (self.pending_trigger, candidate) {
-                (Some(a), Some(b)) if a == b => {
-                    self.trigger_streak = self.trigger_streak.saturating_add(1);
-                }
-                (_, Some(_)) => {
-                    self.pending_trigger = candidate;
-                    self.trigger_streak = 1;
-                }
-                (_, None) => {
-                    self.pending_trigger = None;
-                    self.trigger_streak = 0;
-                }
-            }
-
-            // A trigger fires only once the streak has reached the threshold.
-            if let Some(t) = self.pending_trigger {
-                if self.trigger_streak >= MIN_TRIGGER_DURATION_FRAMES {
-                    eprintln!(
-                        "[BENCH] {} cubes - trigger held for {} consecutive frames, ending step",
-                        self.current_cubes, self.trigger_streak
-                    );
-                    self.record_step(measured_secs, Some(t));
-                    self.done = true;
-                    return true;
-                }
+            if trigger.is_some() {
+                self.record_step(measured_secs, trigger);
+                self.done = true;
+                return true;
             }
 
             // Step timer expired, clean pass for this cube count. With a sync gate the step
@@ -499,7 +444,8 @@ impl BenchmarkState {
                 } else {
                     0.0
                 };
-            if step_elapsed >= step_len {
+            // While red is lit the step goes on until it is clear whether it lasts.
+            if step_elapsed >= step_len && self.red_since.is_none() {
                 if measured_secs < MIN_MEASURED_SECS {
                     eprintln!(
                         "[BENCH] {} cubes - inconclusive (only {:.2}s measured, minimum {:.2}s)",
@@ -533,9 +479,7 @@ impl BenchmarkState {
         self.step_start = now;
         self.measure_start = None;
         self.phase = StepPhase::Warmup;
-        self.measured_frames = 0;
-        self.trigger_streak = 0;
-        self.pending_trigger = None;
+        self.red_since = None;
         self.reset_sync_stats();
         self.measuring_since = None;
         eprintln!(
@@ -547,8 +491,8 @@ impl BenchmarkState {
     fn record_step(&mut self, measured_secs: f32, trigger: Option<BenchTrigger>) {
         let label = match trigger {
             None => "PASS".to_owned(),
-            Some(BenchTrigger::Yellow) => "YELLOW (vblank miss run)".to_owned(),
-            Some(BenchTrigger::Red) => "RED    (sustained pressure)".to_owned(),
+            Some(BenchTrigger::Freeze) => "FREEZE (visible)".to_owned(),
+            Some(BenchTrigger::Red) => "RED    (lasting stutter)".to_owned(),
             Some(BenchTrigger::Sync) => "SYNC   (mean sync below the gate)".to_owned(),
         };
         eprintln!(
@@ -571,18 +515,6 @@ impl BenchmarkState {
     #[inline]
     pub fn is_measuring(&self) -> bool {
         self.phase == StepPhase::Measuring
-    }
-
-    /// Number of frames ingested while in `StepPhase::Measuring`. Reset to
-    /// zero on every step boundary.
-    ///
-    /// The renderer compares this against its `EMA_WARMUP_FRAMES` constant to
-    /// suppress triggers until the `vblank_mul_ema` has had time to converge
-    /// from its 1.0 seed, so random early-window hiccups cannot fire a
-    /// trigger before any real signal exists.
-    #[inline]
-    pub fn measured_frames(&self) -> u32 {
-        self.measured_frames
     }
 
     /// Prints the final human-readable benchmark report to stdout.
@@ -629,8 +561,8 @@ impl BenchmarkState {
             }
             Some(r) => {
                 let signal = match r.trigger.unwrap() {
-                    BenchTrigger::Yellow => "YELLOW - sustained vblank miss run (amber ring)",
-                    BenchTrigger::Red => "RED    - sustained EMA pressure (red diamond)",
+                    BenchTrigger::Freeze => "FREEZE - one freeze long enough to see",
+                    BenchTrigger::Red => "RED    - stutter that lasted (red diamond)",
                     BenchTrigger::Sync => "SYNC   - mean sync below the --bench-sync gate",
                 };
                 println!("\n  ✗  Trigger at     : {} cubes", r.cube_count);
@@ -665,9 +597,9 @@ impl BenchmarkState {
             None => {
                 println!("  Perfect bonus  : +{}", score.perfect_bonus);
             }
-            Some((cube, BenchTrigger::Yellow)) => {
+            Some((cube, BenchTrigger::Freeze)) => {
                 println!(
-                    "  Yellow trigger : {} cubes (penalty {} pts, capped)",
+                    "  Freeze trigger : {} cubes (penalty {} pts, capped)",
                     cube, score.trigger_points
                 );
             }

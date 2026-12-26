@@ -981,11 +981,9 @@ impl<'a> State<'a> {
                         }
                     }
                     PresentEvent::Discarded { token } => {
-                        let before = self.wp_pending.len();
+                        // Normal in Mailbox. The time between the frames that were shown
+                        // around it still counts.
                         self.wp_pending.retain(|(t, _)| *t != token);
-                        if self.wp_pending.len() != before {
-                            self.last_pres_ts = None;
-                        }
                     }
                 }
             }
@@ -1001,6 +999,7 @@ impl<'a> State<'a> {
 
         let samples_empty = samples.is_empty();
         let mut wsi_delta_ms: Option<f32> = None;
+        let mut longest_ms = 0.0f32;
         let mut pacing_record = None;
         for (now_ns, sub, vsync) in samples {
             // A VSYNC-flagged presentation time is a true vblank edge.
@@ -1014,6 +1013,7 @@ impl<'a> State<'a> {
                 now_ns.saturating_sub(prev) as f32 / 1_000_000.0
             });
             self.last_pres_ts = Some(now_ns);
+            longest_ms = longest_ms.max(delta.unwrap_or(0.0));
 
             // Compute a raw vblank multiplier directly from the WSI delta
             // before feeding it into the pacing analyzer. The analyzer may
@@ -1198,34 +1198,10 @@ impl<'a> State<'a> {
         // Runs after the uniforms are updated so the last frame of a step still
         // renders the correct cube count before the machine advances.
         if let Some(bench) = self.benchmark.as_mut() {
-            // Give the EMA time to converge at the start of each measurement
-            // window before any trigger can fire. The previous cube count's
-            // EMA is already reset at the step boundary, but a fresh 1.0 seed
-            // needs ~30 frames at α=0.02 before it reacts meaningfully to a
-            // real 2× frame.
-            const EMA_WARMUP_FRAMES: u32 = 30;
-
             let was_measuring = bench.is_measuring();
             let prev_cubes = bench.current_cubes;
-            let in_ema_warmup = bench.measured_frames() < EMA_WARMUP_FRAMES;
-
-            let miss_for_tick = !samples_empty && !in_ema_warmup && self.any_vblank_miss_this_frame;
-            let pacing_for_tick = if samples_empty || in_ema_warmup {
-                0.0
-            } else {
-                self.pacing_decay
-            };
-            let stutter_for_tick = if samples_empty || in_ema_warmup {
-                0.0
-            } else {
-                self.stutter_decay
-            };
-            let just_done = bench.tick(
-                pacing_for_tick,
-                stutter_for_tick,
-                self.vblank_mul_ema,
-                miss_for_tick,
-            );
+            let red = (!samples_empty).then_some(self.stutter_decay >= 1.0);
+            let just_done = bench.tick(red, longest_ms);
 
             if just_done {
                 self.benchmark_done = true;

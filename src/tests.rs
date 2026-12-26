@@ -124,11 +124,11 @@ mod bench_score {
         }
     }
 
-    fn yellow(cube_count: u32) -> BenchStepResult {
+    fn freeze(cube_count: u32) -> BenchStepResult {
         BenchStepResult {
             cube_count,
             measured_secs: 1.2,
-            trigger: Some(BenchTrigger::Yellow),
+            trigger: Some(BenchTrigger::Freeze),
         }
     }
 
@@ -153,15 +153,15 @@ mod bench_score {
     }
 
     #[test]
-    fn yellow_trigger_at_cube_5_after_4_clean() {
-        let results = vec![clean(1), clean(2), clean(3), clean(4), yellow(5)];
+    fn freeze_trigger_at_cube_5_after_4_clean() {
+        let results = vec![clean(1), clean(2), clean(3), clean(4), freeze(5)];
         let s = BenchScore::compute(&results);
         assert_eq!(s.clean_cubes, 4);
         assert_eq!(s.clean_points, 400);
         assert_eq!(s.trigger_points, 5 * 40); // 200
         assert_eq!(s.perfect_bonus, 0);
         assert_eq!(s.total, 600);
-        assert!(matches!(s.trigger, Some((5, BenchTrigger::Yellow))));
+        assert!(matches!(s.trigger, Some((5, BenchTrigger::Freeze))));
     }
 
     #[test]
@@ -177,8 +177,8 @@ mod bench_score {
     }
 
     #[test]
-    fn yellow_trigger_on_first_step() {
-        let results = vec![yellow(1)];
+    fn freeze_trigger_on_first_step() {
+        let results = vec![freeze(1)];
         let s = BenchScore::compute(&results);
         assert_eq!(s.clean_cubes, 0);
         assert_eq!(s.clean_points, 0);
